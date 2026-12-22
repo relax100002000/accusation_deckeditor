@@ -1,0 +1,691 @@
+/* 控訴 Accusation 卡片搜尋 — 統一規則：沒選＝不限制、選了＝只要這些；同組 OR、跨組 AND
+ * 卡圖、構築規則、Deck Code 解析與 index.html 共用 ../js/common.js */
+'use strict';
+(function(){
+var THEME_KEY = 'accsearch_theme', PAGE_SIZE = 60, CMT = '_ACCcomment';
+var results = [], shown = 0, currentIdx = -1;
+function el(id){ return document.getElementById(id); }
+function esc(s){ return String(s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+function norm(s){ return String(s).normalize('NFKC').toUpperCase(); }
+function thumb(c){ return cardImgSrc(c); }
+
+/* ===== 每張卡預先算好各條件組的值 ===== */
+function n0(v){ return v === '' ? null : v; }
+function uniq(a){ return a.filter(function(v, k){ return a.indexOf(v) == k; }); }
+var CARDS = cardData.map(function(c, i){
+	return {
+		c: c, idx: i,
+		v: {
+			use: [], out: [],
+			type: [c[TYPE]], faction: [c[FACTION]], loc: c[LOCTYPE] ? [c[LOCTYPE]] : [],
+			symbol: c[SYMBOL] ? uniq(csvList(c[SYMBOL])) : ['無'],
+			keyword: keywordsOf(c), alt: ALT_ART[c[ID]].length > 1 ? ['1'] : []
+		},
+		vol: n0(c[VOLUME]), guard: n0(c[GUARD]), cal: n0(c[CALAMITY]), star: n0(c[STARDUST]),
+		hay: {}
+	};
+});
+
+/* ===== 條件組定義 ===== */
+function chipLabels(list, hex){ var o = {}; list.forEach(function(k){ o[k] = '<i class="color-chip" style="background:' + hex[k] + '"></i>' + k; }); return o; }
+function typesSel(){ return state.sel.type; }
+function typeAllows(list){ var s = typesSel(); return !s.length || s.some(function(t){ return list.indexOf(t) != -1; }); }
+
+var FACETS = [
+	{key:'use', label:'牌組', values:['1'], text:'目前牌組可用', labelOf:function(){ return '只顯示目前教主／牌組可用的卡'; }},
+	{key:'out', label:'未放入', values:['1'], text:'未放入牌組', labelOf:function(){ return '隱藏已放入牌組的卡'; }},
+	{key:'faction', label:'教團', values: FACTION_LIST, labelHtml: chipLabels(FACTION_LIST, FACTION_HEX)},
+	{key:'type', label:'種類', values: TYPE_LIST, labelHtml: chipLabels(TYPE_LIST, TYPE_HEX)},
+	{key:'symbol', label:'符號', values: SYMBOL_LIST.concat(['無']), labelHtml: chipLabels(SYMBOL_LIST, SYMBOL_HEX), modal:'sm'},
+	{key:'keyword', label:'效果關鍵字', values: KEYWORD_LIST.map(function(k){ return k[0]; }), modal:'km'},
+	{key:'loc', label:'地點類型', values: LOCTYPE_LIST, show:function(){ return typeAllows(['地點']); }},
+	{key:'vol', label:'聲量', range:true, show:function(){ return typeAllows(['信徒']); }},
+	{key:'guard', label:'守護', range:true, show:function(){ return typeAllows(['地點']); }},
+	{key:'cal', label:'災厄', range:true, show:function(){ return typeAllows(['儀式','信徒','地點','魔法']); }},
+	{key:'star', label:'星塵', range:true, show:function(){ return typeAllows(['魔法']); }},
+	{key:'alt', label:'異畫', values:['1'], text:'有異畫', labelOf:function(){ return '有異畫'; }}
+];
+var MODE_HINT = {any:'任一：具有任一個所選項目即可。', all:'全部：所選項目都要有，可以多出其他項目。', exact:'完全一致：剛好就是所選項目，不能多也不能少。'};
+function facet(key){ return FACETS.filter(function(f){ return f.key == key; })[0]; }
+function visible(f){ return !f.show || f.show(); }
+
+/* ===== 狀態（同步到網址） ===== */
+var state = {q:'', sel:{}, mode:{}, range:{}, sort:'id', dir:1};
+FACETS.forEach(function(f){ if(f.range) state.range[f.key] = [null, null]; else state.sel[f.key] = []; if(f.modal) state.mode[f.key] = 'any'; });
+
+function toURL(){
+	var p = new URLSearchParams();
+	if(state.q) p.set('q', state.q);
+	FACETS.forEach(function(f){
+		if(f.range){ var r = state.range[f.key]; if(r[0] != null || r[1] != null) p.set(f.key, (r[0] != null ? r[0] : '') + '~' + (r[1] != null ? r[1] : '')); }
+		else if(state.sel[f.key].length) p.set(f.key, state.sel[f.key].join(','));
+	});
+	FACETS.forEach(function(f){ if(f.modal && state.mode[f.key] != 'any') p.set(f.modal, state.mode[f.key]); });
+	if(state.sort != 'id') p.set('sort', state.sort);
+	if(state.dir < 0) p.set('dir', 'desc');
+	var s = p.toString();
+	history.replaceState(history.state, '', location.pathname + (s ? '?' + s : ''));
+}
+function fromURL(){
+	var p = new URLSearchParams(location.search);
+	state.q = p.get('q') || '';
+	FACETS.forEach(function(f){
+		var v = p.get(f.key); if(!v) return;
+		if(f.range){ var m = v.split('~'); state.range[f.key] = [m[0] ? +m[0] : null, m[1] ? +m[1] : null]; }
+		else state.sel[f.key] = v.split(',').filter(function(x){ return f.values.indexOf(x) != -1; });
+	});
+	FACETS.forEach(function(f){ if(f.modal){ var mv = p.get(f.modal); state.mode[f.key] = (mv == 'all' || mv == 'exact') ? mv : 'any'; } });
+	state.sort = SORT_KEY[p.get('sort')] ? p.get('sort') : 'id';
+	state.dir = p.get('dir') == 'desc' ? -1 : 1;
+}
+
+/* ===== 關鍵字＋語法（類 Scryfall） =====
+ * 一般字：空格＝且、-字＝排除、"片語"
+ * 欄位：名:/n:  文:/o:  ID:  註:
+ * f:教團 t:種類 y:符號 k:效果關鍵字 loc:地點類型 is:alt（有異畫）；部分文字即可
+ * 數值 vol（聲量）/ guard（守護）/ cal（災厄）/ star（星塵）：= : > >= < <= !=
+ */
+var FIELD_ALIAS = {'名':'name','NAME':'name','N':'name','文':'text','TEXT':'text','O':'text','ID':'id','註':'memo','MEMO':'memo'};
+var KEY_ALIAS = {'VOL':'vol','聲量':'vol','GUARD':'guard','守護':'guard','CAL':'cal','災厄':'cal','STAR':'star','星塵':'star',
+	'T':'type','TYPE':'type','種類':'type','F':'faction','FACTION':'faction','教團':'faction','Y':'symbol','SYM':'symbol','符號':'symbol',
+	'K':'keyword','KW':'keyword','關鍵字':'keyword','LOC':'loc','地點':'loc','IS':'is','HAS':'is'};
+var NUM_KEYS = ['vol','guard','cal','star'];
+function numCompare(op, v, n){
+	if(v == null || isNaN(v)) return false;
+	if(op == ':' || op == '=') return v == n;
+	if(op == '!=') return v != n;
+	if(op == '>') return v > n; if(op == '>=') return v >= n;
+	if(op == '<') return v < n; if(op == '<=') return v <= n;
+	return false;
+}
+function buildSyntax(key, op, val){
+	var k = KEY_ALIAS[norm(key)];
+	if(!k) return null;
+	if(NUM_KEYS.indexOf(k) != -1){
+		var n = +val; if(isNaN(n) || val === '') return null;
+		return function(x){ return numCompare(op, x[k], n); };
+	}
+	if(op != ':' && op != '=' && op != '!=') return null;
+	var w = norm(val), test;
+	if(k == 'is'){
+		if(w != 'ALT' && w != '異畫') return null;
+		test = function(x){ return x.v.alt.length > 0; };
+	}
+	else test = function(x){ return x.v[k].some(function(s){ return norm(s).indexOf(w) != -1; }); };
+	return op == '!=' ? function(x){ return !test(x); } : test;
+}
+function parseQuery(q){
+	var out = [], re = /(-?)(?:"([^"]*)"|((?:[^\s"]|"[^"]*")+))/g, m;
+	q = String(q).replace(/[“”]/g, '"').replace(/　/g, ' ');
+	while((m = re.exec(q))){
+		var neg = m[1] == '-';
+		if(m[2] != null){ var ph = norm(m[2]); if(ph) out.push({neg: neg, field: null, word: ph}); continue; }
+		var tok = m[3];
+		var sm = tok.match(/^([^\s:：=<>!]+)(>=|<=|!=|=|:|：|>|<)(.+)$/);
+		if(sm){
+			var op = sm[2] == '：' ? ':' : sm[2], val = sm[3].replace(/^"|"$/g, '');
+			var test = buildSyntax(sm[1], op, val);
+			if(test){ out.push({neg: neg, test: test}); continue; }
+			var field = (op == ':') ? FIELD_ALIAS[norm(sm[1])] : null;
+			if(field){ out.push({neg: neg, field: field, word: norm(val)}); continue; }
+		}
+		var word = norm(tok);
+		if(word) out.push({neg: neg, field: null, word: word});
+	}
+	return out;
+}
+function hay(x, field, comments){
+	var c = x.c;
+	if(field == 'name') return norm(c[NAME]);
+	if(field == 'id') return norm(c[ID] + ' ' + c[ID].replace('-', ''));
+	if(field == 'memo') return norm(comments[c[ID]] || '');
+	if(field == 'text') return norm(c[TEXT].replace(/[()]/g, ''));
+	x.hay.a = x.hay.a || norm([c[ID], c[ID].replace('-', ''), c[NAME], c[FACTION], c[TYPE], c[LOCTYPE], c[SYMBOL], c[TEXT].replace(/[()]/g, '')].join('\u0001'));
+	return x.hay.a + '\u0001' + norm(comments[c[ID]] || '');
+}
+function textPass(x, terms, comments){
+	for(var i = 0; i < terms.length; i++){
+		var t = terms[i], hit;
+		if(t.test) hit = t.test(x);
+		else hit = hay(x, t.field, comments).indexOf(t.word) != -1;
+		if(hit == t.neg) return false;
+	}
+	return true;
+}
+
+/* ===== 篩選（含各選項的張數） ===== */
+function facetPass(f, x){
+	if(f.range){
+		var r = state.range[f.key], v = x[f.key];
+		if(r[0] == null && r[1] == null) return true;
+		if(v == null) return false;
+		return (r[0] == null || v >= r[0]) && (r[1] == null || v <= r[1]);
+	}
+	var sel = state.sel[f.key];
+	if(!sel.length) return true;
+	var vals = x.v[f.key];
+	if(f.modal && state.mode[f.key] == 'all') return sel.every(function(s){ return vals.indexOf(s) != -1; });
+	if(f.modal && state.mode[f.key] == 'exact') return vals.length == sel.length && sel.every(function(s){ return vals.indexOf(s) != -1; });
+	return sel.some(function(s){ return vals.indexOf(s) != -1; });
+}
+function isActive(f){
+	if(!visible(f)) return false;
+	if(f.range){ var r = state.range[f.key]; return r[0] != null || r[1] != null; }
+	return state.sel[f.key].length > 0;
+}
+var counts = {};
+var SORT_KEY = {id:function(x){ return x.idx; }, vol:function(x){ return x.vol; }, guard:function(x){ return x.guard; }, cal:function(x){ return x.cal; }, star:function(x){ return x.star; }, name:function(x){ return x.c[NAME]; }, type:function(x){ return typeIdx(x.c); }};
+function compute(){
+	var terms = parseQuery(state.q), comments = {};
+	if(terms.length){ for(var k = 0; k < localStorage.length; k++){ var key = localStorage.key(k); if(key && key.slice(-CMT.length) == CMT) comments[key.slice(0, -CMT.length)] = localStorage.getItem(key) || ''; } }
+	// 「目前牌組可用」：已選教主時不列其他教主（種類只選教主時除外，方便換教主）
+	var dk = deckRows(), onlyLeader = state.sel.type.length == 1 && state.sel.type[0] == '教主';
+	CARDS.forEach(function(x){
+		var has = inDeck(x.c, dk);
+		x.v.use = (isLeader(x.c) ? (!dk.leader.length || onlyLeader || has) : usableInDeck(x.c, dk)) ? ['1'] : [];
+		x.v.out = has ? [] : ['1'];
+	});
+	var act = FACETS.filter(isActive), out = [];
+	counts = {}; FACETS.forEach(function(f){ counts[f.key] = {}; });
+	function add(f, x){ if(f.range) return; x.v[f.key].forEach(function(v){ counts[f.key][v] = (counts[f.key][v] || 0) + 1; }); }
+	CARDS.forEach(function(x){
+		if(terms.length && !textPass(x, terms, comments)) return;
+		var fails = [];
+		for(var i = 0; i < act.length && fails.length < 2; i++) if(!facetPass(act[i], x)) fails.push(act[i]);
+		if(!fails.length){ out.push(x); FACETS.forEach(function(f){ add(f, x); }); }
+		else if(fails.length == 1) add(fails[0], x);
+	});
+	var s = state.sort, d = state.dir;
+	if(s != 'id' || d < 0){
+		var key = SORT_KEY[s];
+		out.sort(function(a, b){
+			var va = key(a), vb = key(b);
+			if(va == null && vb == null) return a.idx - b.idx;
+			if(va == null) return 1; if(vb == null) return -1;
+			var r = typeof va == 'string' ? va.localeCompare(vb, 'zh-Hant') : (va == vb ? 0 : va < vb ? -1 : 1);
+			return r ? r * d : a.idx - b.idx;
+		});
+	}
+	return out;
+}
+
+/* ===== 畫面 ===== */
+function chipHtml(f, v){
+	var on = state.sel[f.key].indexOf(v) != -1, n = counts[f.key][v] || 0;
+	var label = f.labelHtml && f.labelHtml[v] ? f.labelHtml[v] : f.labelOf ? f.labelOf(v) : esc(v);
+	var cls = 'chip' + (!n && !on ? ' zero' : '');
+	return '<label class="' + cls + '"><input type="checkbox" data-f="' + f.key + '" value="' + esc(v) + '"' + (on ? ' checked' : '') + '><span>' + label + ' <span class="n">' + n + '</span></span></label>';
+}
+function renderFacets(){
+	var scrolls = {}; document.querySelectorAll('#facets .chips.scroll').forEach(function(e){ scrolls[e.dataset.f] = e.scrollTop; });
+	var html = '<div class="helpbox">每一組：<b>沒選＝不限制</b>，選了＝只要這些。同組任一符合，不同組要同時符合。數字＝符合其他條件、且具有該選項的張數（0 的選項會變淡）。<br>' +
+		'<details><summary><b>搜尋框語法</b>（可和下方條件一起用）</summary>' +
+		'空格＝且，<code>-字</code>＝排除，<code>"…"</code>＝片語；<code>名:</code> <code>文:</code> <code>ID:</code> <code>註:</code> 指定欄位<br>' +
+		'<code>f:</code>教團　<code>t:</code>種類　<code>y:</code>符號　<code>k:</code>效果關鍵字　<code>loc:</code>地點類型（輸入部分文字即可）　<code>is:alt</code> 有異畫<br>' +
+		'<b>數值</b> <code>vol</code>聲量　<code>guard</code>守護　<code>cal</code>災厄　<code>star</code>星塵：<code>= &gt; &gt;= &lt; &lt;= !=</code>（中文名稱也可以）<br>' +
+		'例：<code>f:鴉 t:信徒 聲量&gt;=3</code>　<code>k:詠頌 y:夜幕</code>　<code>t:魔法 星塵&lt;=2</code>（前面加 <code>-</code> 為否定）</details></div>';
+	FACETS.forEach(function(f){
+		if(!visible(f)) return;
+		var sub = f.ctx ? '<span class="sub">（' + f.ctx + '）</span>' : '';
+		var clr = isActive(f) ? '<button data-clear="' + f.key + '">清除</button>' : '';
+		html += '<div class="fgroup' + (f.ctx && typesSel().length ? ' ctx' : '') + '"><div class="hd"><h3>' + f.label + sub + '</h3>' + clr + '</div>';
+		if(f.range){
+			var r = state.range[f.key];
+			html += '<div class="range"><input type="number" inputmode="numeric" data-r="' + f.key + '" data-i="0" placeholder="最小" value="' + (r[0] != null ? r[0] : '') + '">〜' +
+				'<input type="number" inputmode="numeric" data-r="' + f.key + '" data-i="1" placeholder="最大" value="' + (r[1] != null ? r[1] : '') + '"></div>';
+		} else {
+			html += '<div class="chips' + (f.scroll ? ' scroll' : '') + '" data-f="' + f.key + '">' + f.values.map(function(v){ return chipHtml(f, v); }).join('') + '</div>';
+			if(f.modal){ var md = state.mode[f.key]; html += '<div class="coloropts"><div class="seg small"><span class="seglabel">比對</span><button data-mf="' + f.key + '" data-mode="any" class="' + (md == 'any' ? 'on' : '') + '">任一</button><button data-mf="' + f.key + '" data-mode="all" class="' + (md == 'all' ? 'on' : '') + '">全部</button><button data-mf="' + f.key + '" data-mode="exact" class="' + (md == 'exact' ? 'on' : '') + '">完全一致</button></div></div>' + '<div class="note">' + MODE_HINT[md] + '</div>'; }
+		}
+		html += '</div>';
+	});
+	el('facets').innerHTML = html;
+	document.querySelectorAll('#facets .chips.scroll').forEach(function(e){ if(scrolls[e.dataset.f]) e.scrollTop = scrolls[e.dataset.f]; });
+}
+function renderActive(){
+	var html = '', n = 0;
+	FACETS.forEach(function(f){
+		if(!isActive(f)) return;
+		var txt;
+		if(f.range){ var r = state.range[f.key]; txt = (r[0] != null ? r[0] : '') + '〜' + (r[1] != null ? r[1] : ''); }
+		else { var md = f.modal ? state.mode[f.key] : 'any'; txt = f.text ? f.text : state.sel[f.key].map(esc).join(md == 'any' ? '／' : '＋') + (md == 'exact' ? '（完全一致）' : ''); }
+		html += '<button class="achip" data-rm="' + f.key + '"><i>' + f.label + '</i><b>' + txt + '</b><span class="x">✕</span></button>'; n++;
+	});
+	if(n > 1) html += '<button class="achip clearall" id="chipClearAll">全部清除</button>';
+	el('activeChips').innerHTML = html;
+	var b = el('filterBadge'); b.hidden = !n; b.textContent = n;
+}
+function cardTile(x, i){
+	var c = x.c, dn = deckCopies(c);
+	return '<button class="card" data-idx="' + i + '"><div class="imgwrap"><img loading="lazy" decoding="async" src="' + esc(thumb(c)) + '" alt="">' + (dn ? '<span class="inDeck">✓</span>' : '') + '</div>' +
+		'<div class="cap"><div class="cid">' + esc(c[ID]) + '</div><div class="cname">' + esc(c[NAME]) + '</div></div></button>';
+}
+var RES = [];
+function renderMore(){
+	if(shown >= results.length) return;
+	var end = Math.min(shown + PAGE_SIZE, results.length), html = '';
+	for(var i = shown; i < end; i++) html += cardTile(RES[i], i);
+	el('grid').insertAdjacentHTML('beforeend', html);
+	shown = end;
+}
+function run(keepScroll){
+	RES = compute();
+	results = RES.map(function(x){ return x.c; });
+	shown = 0;
+	el('grid').innerHTML = results.length ? '' : '<div class="empty">沒有符合條件的卡片</div>';
+	renderMore();
+	el('count').textContent = results.length + ' / ' + CARDS.length + ' 張';
+	el('count2').textContent = results.length;
+	el('sort').value = state.sort; el('dir').textContent = state.dir > 0 ? '↑' : '↓';
+	renderActive();
+	if(el('filterSheet').classList.contains('open')) renderFacets();
+	toURL();
+	if(!keepScroll) window.scrollTo(0, 0);
+}
+var timer = null;
+function runLater(){ clearTimeout(timer); timer = setTimeout(run, 200); }
+
+function clearFacet(key){ var f = facet(key); if(f.range) state.range[key] = [null, null]; else state.sel[key] = []; if(f.modal) state.mode[key] = 'any'; }
+function clearAll(){ FACETS.forEach(function(f){ clearFacet(f.key); }); }
+
+/* ===== 事件 ===== */
+el('facets').addEventListener('change', function(e){
+	var t = e.target;
+	if(t.dataset.f){
+		var s = state.sel[t.dataset.f], i = s.indexOf(t.value);
+		if(t.checked && i == -1) s.push(t.value);
+		if(!t.checked && i != -1) s.splice(i, 1);
+		var f = facet(t.dataset.f); s.sort(function(a, b){ return f.values.indexOf(a) - f.values.indexOf(b); });
+		run(true);
+	} else if(t.dataset.r){
+		state.range[t.dataset.r][+t.dataset.i] = t.value === '' ? null : +t.value;
+		run(true);
+	}
+});
+el('facets').addEventListener('click', function(e){
+	var m = e.target.closest('[data-mode]'), c = e.target.closest('[data-clear]');
+	if(m){ state.mode[m.dataset.mf] = m.dataset.mode; run(true); }
+	if(c){ clearFacet(c.dataset.clear); run(true); }
+});
+el('activeChips').addEventListener('click', function(e){
+	var b = e.target.closest('.achip'); if(!b) return;
+	if(b.id == 'chipClearAll') clearAll(); else clearFacet(b.dataset.rm);
+	run();
+});
+el('clearAll').addEventListener('click', function(){ clearAll(); run(true); });
+el('q').addEventListener('input', function(){ state.q = this.value; el('searchbox').classList.toggle('has', !!this.value); runLater(); });
+el('q').addEventListener('keydown', function(e){ if(e.key == 'Enter'){ this.blur(); run(); } });
+el('clearText').addEventListener('click', function(){ el('q').value = state.q = ''; el('searchbox').classList.remove('has'); run(); });
+el('sort').addEventListener('change', function(){ state.sort = this.value; state.dir = (this.value == 'vol' || this.value == 'guard' || this.value == 'cal') ? -1 : 1; run(); });
+el('dir').addEventListener('click', function(){ state.dir = -state.dir; run(); });
+el('shareBtn').addEventListener('click', function(){
+	var b = this;
+	(navigator.clipboard ? navigator.clipboard.writeText(location.href) : Promise.reject()).then(function(){ b.textContent = '✓'; }, function(){ prompt('網址', location.href); }).then(function(){ setTimeout(function(){ b.textContent = '🔗'; }, 1200); });
+});
+el('filterBtn').addEventListener('click', function(){ renderFacets(); openSheet('filterSheet'); });
+new IntersectionObserver(function(en){ if(en[0].isIntersecting) renderMore(); }, {rootMargin: '800px'}).observe(el('sentinel'));
+
+var openStack = [];
+function openSheet(id){ var s = el(id); if(!s.classList.contains('open')){ s.classList.add('open'); openStack.push(id); history.pushState({sheet: id}, '', location.href); document.body.style.overflow = 'hidden'; } }
+function closeTop(){ var id = openStack.pop(); if(id) el(id).classList.remove('open'); if(!openStack.length) document.body.style.overflow = ''; }
+window.addEventListener('popstate', closeTop);
+document.querySelectorAll('[data-close]').forEach(function(b){ b.addEventListener('click', function(){ if(openStack.length) history.back(); }); });
+
+function applyTheme(){ var t = localStorage.getItem(THEME_KEY); if(t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
+el('themeBtn').addEventListener('click', function(){
+	var dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme == 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+	localStorage.setItem(THEME_KEY, dark ? 'light' : 'dark'); applyTheme();
+});
+
+/* ===== 詳情 ===== */
+function infoTable(c){
+	var rows = [];
+	function r(label, val){ if(val !== '' && val != null) rows.push('<tr><th>' + label + '</th><td>' + val + '</td></tr>'); }
+	function chip(hex, t){ return '<i class="color-chip" style="background:' + hex + '"></i>' + esc(t); }
+	r('卡號', esc(c[ID]));
+	r('卡名', '<b>' + esc(c[NAME]) + '</b>');
+	r('教團', chip(FACTION_HEX[c[FACTION]], c[FACTION]));
+	r('種類', chip(TYPE_HEX[c[TYPE]], c[TYPE]) + (c[LOCTYPE] ? '・' + esc(c[LOCTYPE]) : ''));
+	r('聲量', c[VOLUME]); r('守護', c[GUARD]); r('災厄', c[CALAMITY]); r('星塵', c[STARDUST]);
+	r('符號', symbolsHtml(c));
+	var bad = illegalReason(c, deckRows());
+	if(bad) rows.push('<tr class="ban"><th>限制</th><td>' + esc(bad) + '</td></tr>');
+	rows.push('<tr><td colspan="2">' + formatText(c[TEXT]) + keywordNotes(c).map(function(k){ return '<div class="note">※' + esc(k) + '</div>'; }).join('') + '</td></tr>');
+	return '<table class="info">' + rows.join('') + '</table>';
+}
+/* 同一張卡的各卡圖：key = 版本卡號 */
+function artsOf(c){
+	return ALT_ART[c[ID]].map(function(a, i){ return {key: a[0], src: cardImgSrc(withArt(c, a[0])), label: i ? a[2] : '一般版'}; });
+}
+function fullSrc(c, key){ return cardImgSrc(withArt(c, key), true); }
+// idx = -1：卡片不在目前搜尋結果中 (從牌組開啟)
+function showDetail(idx, card){
+	currentIdx = idx;
+	var d = card || results[idx], arts = artsOf(d);
+	el('detailTitle').textContent = d[ID];
+	var cm = localStorage.getItem(d[ID] + CMT) || '';
+	el('detailBody').innerHTML =
+		'<div class="navrow"><button class="btn" id="prevCard"' + (idx <= 0 ? ' disabled' : '') + '>‹ 上一張</button>' +
+		'<span class="note">' + (idx < 0 ? '不在搜尋結果中' : (idx + 1) + ' / ' + results.length) + '</span>' +
+		'<button class="btn" id="nextCard"' + (idx < 0 || idx >= results.length - 1 ? ' disabled' : '') + '>下一張 ›</button></div>' +
+		'<img class="detail-img" id="detailImg" src="' + esc(fullSrc(d, d[ID])) + '" alt="' + esc(d[ID]) + '">' +
+		altArtBlock(arts) +
+		deckRowHtml() +
+		infoTable(d) +
+		'<div class="comment"><h3>註解（與 deckeditor 共用，可被關鍵字搜尋）</h3><textarea id="comment">' + esc(cm) + '</textarea>' +
+		'<button class="btn" id="saveComment">更新</button></div>';
+	el('detailBody').scrollTop = 0;
+	wireDetailDeck(d);
+	wireAltArt(d, arts);
+	el('prevCard').onclick = function(){ if(idx > 0) showDetail(idx - 1); };
+	el('nextCard').onclick = function(){ if(idx < results.length - 1) showDetail(idx + 1); };
+	el('saveComment').onclick = function(){
+		var v = el('comment').value;
+		if(v != '') localStorage.setItem(d[ID] + CMT, v); else localStorage.removeItem(d[ID] + CMT);
+		this.textContent = '已儲存 ✓'; var b = this; setTimeout(function(){ b.textContent = '更新'; }, 1200);
+	};
+	openSheet('detailSheet');
+}
+function altArtBlock(arts){
+	if(arts.length <= 1) return '';
+	return '<div class="altart"><button class="btn" id="altArtBtn">🖼 看異畫（' + arts.length + ' 張）</button>' +
+		'<div class="altart-grid" id="altArtGrid" hidden>' + arts.map(function(a, k){
+			return '<button class="altart-item' + (k == 0 ? ' on' : '') + '" data-k="' + k + '"><img loading="lazy" src="' + esc(a.src) + '" alt=""><span>' + esc(a.label) + '</span></button>';
+		}).join('') + '</div></div>';
+}
+function wireAltArt(c, arts){
+	var btn = el('altArtBtn');
+	if(!btn) return;
+	var grid = el('altArtGrid');
+	btn.onclick = function(){
+		grid.hidden = !grid.hidden;
+		btn.textContent = grid.hidden ? '🖼 看異畫（' + arts.length + ' 張）' : '收起';
+	};
+	grid.onclick = function(e){
+		var it = e.target.closest('.altart-item'); if(!it) return;
+		detailArt = arts[+it.dataset.k].key;
+		grid.querySelectorAll('.altart-item').forEach(function(x){ x.classList.toggle('on', x === it); });
+		el('detailImg').src = fullSrc(c, detailArt);
+		el('detailBody').scrollTo({top: 0, behavior: 'smooth'});
+	};
+}
+
+/* ===== 組牌：控訴設定（牌組列 = common.js 的卡片列，版本記在 ART 欄） ===== */
+function deckRows(){ var o = {}; ZONES.forEach(function(z){ o[z] = deck[z].map(function(e){ return e.c; }); }); return o; }
+function leaderOf(){ return deck.leader[0] ? deck.leader[0].c : null; }
+var GAME = {
+	deckKey: 'accsearch_deck', ZONES: ['leader','ritual','main'], ZLABEL: {leader:'教主', ritual:'儀式', main:'主牌組'}, ZMAX: ZONE_MAX,
+	namesKey: 'ACCDeckNameList', codeKey: function(n){ return 'ACC_deck_' + n; },
+	check: function(c){ return limitReason(c, deckRows()); },
+	add: function(c, art, z){ deck[z].push({c: withArt(c, art)}); },
+	sort: function(z){ var f = deckSorter(deckRows()); deck[z].sort(function(a, b){ return f(a.c, b.c); }); },
+	artsOf: function(c){ return artsOf(c); },
+	applyArt: function(e, key){ e.c = withArt(e.c, key); },
+	same: function(e, c){ return e.c[ID] == c[ID]; }
+};
+
+/* ===== 組牌（與 ../index.html 共用 localStorage 的牌組清單與 Deck Code） ===== */
+var DECK_KEY = GAME.deckKey, ZONES = GAME.ZONES, ZMAX = GAME.ZMAX, ZLABEL = GAME.ZLABEL;
+var deck = {name: '', dirty: false};   // 各區 deck[z] = [{c: 卡片列}]
+ZONES.forEach(function(z){ deck[z] = []; });
+function codeId(e){ return deckCardId(e.c); }
+function deckCount(){ return ZONES.reduce(function(t, z){ return t + deck[z].length; }, 0); }
+function copiesIn(c, z){ return deck[z].filter(function(e){ return GAME.same(e, c); }).length; }
+function deckCopies(c){ return ZONES.reduce(function(t, z){ return t + copiesIn(c, z); }, 0); }
+// 回傳空字串＝成功，否則是失敗原因；規則不符只提示
+function deckAdd(c, art){
+	var z = zoneOf(c), r = GAME.check(c); if(r) return r;
+	var bad = illegalReason(c, deckRows());
+	GAME.add(c, art, z); ZONES.forEach(GAME.sort); deckChanged();
+	toast(bad ? '⚠ ' + bad : z == 'leader' ? '教主：' + c[NAME] : '已加入：' + c[NAME]);
+	return '';
+}
+function deckRemove(c){
+	ZONES.forEach(function(z){ deck[z] = deck[z].filter(function(e){ return !GAME.same(e, c); }); });
+	deckChanged();
+}
+function deckCode(){ return buildDeckCode(deckRows()); }
+function loadCode(code){
+	var r = parseCode(code);
+	ZONES.forEach(function(z){ deck[z] = r[z].map(function(c){ return {c: c}; }); });
+	ZONES.forEach(GAME.sort);
+	return r;
+}
+
+/* 與 index.html 共用的牌組清單 */
+function readNames(){
+	var raw = localStorage.getItem(GAME.namesKey); if(!raw) return [];
+	try { var j = JSON.parse(raw); if(Array.isArray(j)) return j; } catch(e){}
+	return raw.split(',').filter(Boolean);
+}
+function writeNames(a){ localStorage.setItem(GAME.namesKey, JSON.stringify(a)); }
+function persistDeck(){ try { localStorage.setItem(DECK_KEY, JSON.stringify({name: deck.name, dirty: deck.dirty, code: deckCode()})); } catch(e){} }
+function toast(msg){
+	var t = el('toast'); t.textContent = msg; t.classList.add('show');
+	clearTimeout(toast.t); toast.t = setTimeout(function(){ t.classList.remove('show'); }, 1600);
+}
+// 牌組相關條件有開啟時，加減卡後重新篩選（保留捲動位置）
+function refilter(){ if(state.sel.use.length || state.sel.out.length) run(true); }
+function deckChanged(){ deck.dirty = true; persistDeck(); renderDock(); refreshBadges(); refreshDetailDeck(); refilter(); }
+function refreshBadges(){
+	document.querySelectorAll('#grid .card').forEach(function(t){
+		var c = results[+t.dataset.idx]; if(!c) return;
+		var n = deckCopies(c), b = t.querySelector('.inDeck');
+		if(n){ if(!b){ b = document.createElement('span'); b.className = 'inDeck'; t.querySelector('.imgwrap').appendChild(b); } b.textContent = '✓'; }
+		else if(b) b.remove();
+	});
+}
+
+function renderDock(){
+	el('dockName').textContent = (deck.name || '（未命名）') + (deck.dirty ? ' *' : '');
+	el('dockCounts').textContent = '教主 ' + deck.leader.length + '/1　儀式 ' + deck.ritual.length + '/3　主 ' + deck.main.length + '/' + MAIN_MAX;
+	if(!el('dockPanel').classList.contains('open')) return;
+	var names = readNames();
+	el('deckSel').innerHTML = '<option value="">（目前工作中的牌組）</option>' + names.map(function(n){ return '<option value="' + esc(n) + '"' + (n == deck.name ? ' selected' : '') + '>' + esc(n) + '</option>'; }).join('');
+	var rows = deckRows(), h = leaderOf(), sym = symbolCount(allCards(rows));
+	var html = '<div class="note" style="margin:0 0 4px">點上方卡庫的卡＝加入牌組，長按＝看詳細；長按（電腦：右鍵）牌組裡的卡圖可換異畫</div>' +
+		(deckCount() ? '<div class="note">符號合計 ' + SYMBOL_LIST.filter(function(s){ return sym[s]; }).map(function(s){ return symbolHtml(s, 1).replace('</i>', ' ' + sym[s] + '</i>'); }).join(' ') + '</div>' : '') +
+		deckWarnings(rows).map(function(w){ return '<div class="dwarn">⚠ ' + esc(w) + '</div>'; }).join('') +
+		(h && factionRituals(h[FACTION]).some(function(c){ return !limitReason(c, rows); }) ? '<button class="btn" data-rituals style="width:100%;margin-top:6px;padding:6px">帶入 ' + h[FACTION] + ' 儀式</button>' : '');
+	ZONES.forEach(function(z){
+		html += '<div class="dzone"><h4>' + ZLABEL[z] + ' <span>' + deck[z].length + ' / ' + ZMAX[z] + '</span></h4><div class="dgrid">' +
+			(deck[z].length ? deck[z].map(function(e, i){
+				return '<div class="dcard' + (illegalReason(e.c, rows) ? ' illegal' : '') + '"><img loading="lazy" src="' + esc(cardImgSrc(e.c)) + '" alt="' + esc(e.c[NAME]) + '" data-z="' + z + '" data-i="' + i + '" data-key="' + esc(codeId(e)) + '">' +
+					'<div class="dbtn"><button data-dm="' + z + ':' + i + '">移除</button></div></div>';
+			}).join('') : '<div class="note">尚無卡片</div>') + '</div></div>';
+	});
+	el('dockBody').innerHTML = html;
+}
+function setDockOpen(open){
+	el('dockPanel').classList.toggle('open', open);
+	el('dockArrow').textContent = open ? '▼' : '▲';
+	document.body.classList.toggle('dockOpen', open);
+	if(open) renderDock();
+}
+function entryAt(s){ var p = s.split(':'); return {z: p[0], e: deck[p[0]][+p[1]]}; }
+el('dockBar').addEventListener('click', function(){ setDockOpen(!el('dockPanel').classList.contains('open')); });
+el('dockBody').addEventListener('click', function(e){
+	if(e.target.closest('[data-rituals]')){
+		factionRituals(leaderOf()[FACTION]).forEach(function(c){ if(!GAME.check(c)) GAME.add(c, null, 'ritual'); });
+		GAME.sort('ritual'); deckChanged(); return;
+	}
+	var m = e.target.closest('[data-dm]'), r;
+	if(m){ r = entryAt(m.dataset.dm); if(r.e){ deck[r.z].splice(+m.dataset.dm.split(':')[1], 1); deckChanged(); } }
+	else if(e.target.tagName == 'IMG'){ r = entryAt(e.target.dataset.z + ':' + e.target.dataset.i); if(r.e) showDetail(results.indexOf(cardById[r.e.c[ID]]), cardById[r.e.c[ID]]); }
+});
+function confirmDiscard(){ return !deck.dirty || deckCount() == 0 || confirm('目前牌組有未儲存的變更，要放棄嗎？'); }
+function afterLoad(){ persistDeck(); renderDock(); refreshBadges(); refreshDetailDeck(); refilter(); }
+el('deckSel').addEventListener('change', function(){
+	var n = this.value;
+	if(!n || !confirmDiscard()){ renderDock(); return; }
+	loadCode(localStorage.getItem(GAME.codeKey(n)) || ''); deck.name = n; deck.dirty = false; afterLoad();
+});
+function saveAs(name){
+	if(!name){ toast('請輸入牌組名稱'); return; }
+	var names = readNames(), exist = names.indexOf(name) != -1;
+	if(exist && name != deck.name && !confirm('已有同名牌組，要覆蓋嗎？')) return;
+	localStorage.setItem(GAME.codeKey(name), deckCode());
+	if(!exist){ names.push(name); writeNames(names); }
+	deck.name = name; deck.dirty = false; persistDeck(); renderDock(); toast('已儲存「' + name + '」（index.html 也看得到）');
+}
+el('deckSave').addEventListener('click', function(){ if(deck.name) saveAs(deck.name); else { var n = prompt('牌組名稱'); if(n) saveAs(n.trim()); } });
+el('deckSaveAs').addEventListener('click', function(){ var n = prompt('另存為（牌組名稱）', deck.name); if(n) saveAs(n.trim()); });
+el('deckClear').addEventListener('click', function(){ if(!confirm('清空目前牌組？（不會刪除已儲存的牌組）')) return; ZONES.forEach(function(z){ deck[z] = []; }); deck.name = ''; deck.dirty = false; afterLoad(); });
+function openCode(imp){
+	el('codeTitle').textContent = imp ? '匯入牌組' : 'Deck Code';
+	el('codeText').value = imp ? '' : deckCode();
+	el('codeText').readOnly = !imp;
+	el('codeText').placeholder = imp ? 'leader,CRO-01\nritual,CRO-02,...\nmain,CRO-05,...\n\n也可貼卡名清單（一行一張），或「控訴-卡牌查詢與組牌」匯出的文字／JSON' : '';
+	el('codeCopy').textContent = '複製';
+	el('codeCopy').hidden = imp; el('codeLoad').hidden = !imp;
+	openSheet('codeSheet');
+}
+el('deckCopy').addEventListener('click', function(){ openCode(false); });
+el('codeCopy').addEventListener('click', function(){
+	var t = el('codeText'), b = this; t.select();
+	(navigator.clipboard ? navigator.clipboard.writeText(t.value) : Promise.reject()).then(function(){ b.textContent = '已複製 ✓'; }, function(){ try { document.execCommand('copy'); b.textContent = '已複製 ✓'; } catch(e){ toast('請手動複製'); } });
+});
+el('deckImport').addEventListener('click', function(){ openCode(true); });
+el('codeLoad').addEventListener('click', function(){
+	var code = el('codeText').value; if(!code.trim()) return;
+	if(!confirmDiscard()) return;
+	var r = loadCode(code); deck.name = ''; deck.dirty = true; afterLoad();
+	if(openStack.length) history.back();
+	toast(loadMessage(r) || '已匯入 ' + deckCount() + ' 張');
+});
+(function restoreDeck(){
+	try { var s = JSON.parse(localStorage.getItem(DECK_KEY) || 'null'); if(s){ loadCode(s.code); deck.name = s.name || ''; deck.dirty = !!s.dirty; } } catch(e){}
+	renderDock();
+})();
+
+/* 長按（或右鍵）牌組裡的卡 → 換卡圖 */
+var artPick = null;
+function openArtPick(c, key){
+	var arts = GAME.artsOf(c);
+	if(arts.length <= 1){ toast('這張卡沒有異畫'); return; }
+	artPick = {c: c, key: key};
+	el('artPickTitle').textContent = c[NAME];
+	var n = ZONES.reduce(function(t, z){ return t + deck[z].filter(function(e){ return codeId(e) == key; }).length; }, 0);
+	el('artPickAll').parentNode.hidden = n < 2;
+	el('artPickAll').checked = false;
+	el('artPickGrid').innerHTML = arts.map(function(a){
+		return '<button class="altart-item' + (a.key == key ? ' on' : '') + '" data-key="' + esc(a.key) + '"><img loading="lazy" src="' + esc(a.src) + '" alt="" onerror="this.style.opacity=.3"><span>' + esc(a.label) + '</span></button>';
+	}).join('');
+	openSheet('artSheet');
+}
+el('artPickGrid').addEventListener('click', function(e){
+	var it = e.target.closest('.altart-item'); if(!it || !artPick) return;
+	var key = artPick.key, all = el('artPickAll').checked, done = 0;
+	ZONES.forEach(function(z){
+		deck[z].forEach(function(en){
+			if(codeId(en) != key) return;
+			if(done && !all) return;
+			GAME.applyArt(en, it.dataset.key); done++;
+		});
+	});
+	if(done){ ZONES.forEach(GAME.sort); deckChanged(); }
+	if(openStack.length) history.back();
+	toast('已更換卡圖' + (done > 1 ? '（' + done + ' 張）' : ''));
+});
+(function(){
+	var timer = null, fired = false;
+	function clear(){ clearTimeout(timer); timer = null; }
+	el('dockBody').addEventListener('pointerdown', function(e){
+		var img = e.target.closest('.dcard img'); if(!img || e.button === 2) return;
+		fired = false; clear();
+		timer = setTimeout(function(){ fired = true; var r = entryAt(img.dataset.z + ':' + img.dataset.i); if(r.e) openArtPick(r.e.c, img.dataset.key); }, 1000);
+	});
+	['pointerup','pointerleave','pointercancel','pointermove'].forEach(function(ev){ el('dockBody').addEventListener(ev, clear); });
+	el('dockBody').addEventListener('contextmenu', function(e){
+		var img = e.target.closest('.dcard img'); if(!img) return;
+		e.preventDefault(); clear(); fired = true; var r = entryAt(img.dataset.z + ':' + img.dataset.i); if(r.e) openArtPick(r.e.c, img.dataset.key);
+	});
+	el('dockBody').addEventListener('click', function(e){ if(fired && e.target.closest('.dcard img')){ e.stopImmediatePropagation(); e.preventDefault(); fired = false; } }, true);
+})();
+
+/* 卡庫：牌組列收起＝點卡看詳細；展開＝點卡加入牌組、長按看詳細 */
+(function(){
+	var timer = null, fired = false;
+	function dockOpen(){ return el('dockPanel').classList.contains('open'); }
+	function clear(){ clearTimeout(timer); timer = null; }
+	el('grid').addEventListener('pointerdown', function(e){
+		var t = e.target.closest('.card'); if(!t || !dockOpen() || e.button === 2) return;
+		fired = false; clear();
+		timer = setTimeout(function(){ fired = true; showDetail(+t.dataset.idx); }, 1000);
+	});
+	['pointerup','pointerleave','pointercancel','pointermove'].forEach(function(ev){ el('grid').addEventListener(ev, clear); });
+	el('grid').addEventListener('contextmenu', function(e){ if(dockOpen() && e.target.closest('.card')) e.preventDefault(); });
+	el('grid').addEventListener('click', function(e){
+		var t = e.target.closest('.card'); if(!t) return;
+		if(fired){ fired = false; return; }
+		if(dockOpen()){ var r = deckAdd(results[+t.dataset.idx], null); if(r) toast(r); return; }
+		showDetail(+t.dataset.idx);
+	});
+})();
+
+/* 詳情頁的加入／移除 */
+var detailArt = null, detailCard = null;
+function deckRowHtml(){ return '<div class="deckrow"><button class="btn" id="dkMinus">移除</button><span id="dkInfo"></span><button class="btn primary" id="dkPlus">＋ 加入牌組</button></div>'; }
+function refreshDetailDeck(){
+	if(!detailCard || !el('dkInfo')) return;
+	var z = zoneOf(detailCard), has = deckCopies(detailCard) > 0;
+	el('dkInfo').textContent = has ? '已在牌組中' : ZLABEL[z] + ' ' + deck[z].length + ' / ' + ZMAX[z];
+	el('dkMinus').disabled = !has; el('dkPlus').disabled = has;
+}
+function wireDetailDeck(d){
+	detailCard = d; detailArt = null;
+	if(!el('dkPlus')) return;
+	el('dkPlus').onclick = function(){ var r = deckAdd(d, detailArt); if(r) toast(r); };
+	el('dkMinus').onclick = function(){ deckRemove(d); };
+	refreshDetailDeck();
+}
+
+/* ===== 安裝 App / service worker ===== */
+var deferredPrompt = null;
+// 安裝 App：瀏覽器支援時直接跳出安裝視窗；不支援（iPhone Safari 等）或已被關過時，顯示手動安裝步驟
+(function(){
+  var btn = el('installBtn'); if(!btn) return;
+  var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+  if(standalone){ btn.hidden = true; return; }
+  window.addEventListener('beforeinstallprompt', function(e){ e.preventDefault(); deferredPrompt = e; });
+  window.addEventListener('appinstalled', function(){ deferredPrompt = null; btn.hidden = true; });
+  btn.addEventListener('click', function(){
+    if(deferredPrompt){
+      var p = deferredPrompt; deferredPrompt = null; p.prompt();
+      if(p.userChoice) p.userChoice.then(function(r){ if(r && r.outcome == 'accepted') btn.hidden = true; });
+      return;
+    }
+    showInstallHelp();
+  });
+  function showInstallHelp(){
+    var ua = navigator.userAgent;
+    var ios = /iPad|iPhone|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+    var android = /Android/.test(ua);
+    var steps, note = '';
+    if(ios){
+      steps = ['用 Safari 開啟這一頁', '點下方工具列的「分享」按鈕（方框加向上箭頭）', '往下找到「加入主畫面」，再點「新增」'];
+      note = 'iOS 16.4 以上的 Chrome／Edge 也可從分享選單加入主畫面。';
+    } else if(android){
+      steps = ['用 Chrome 開啟這一頁', '點右上角的「⋮」選單', '選「安裝應用程式」或「加到主畫面」，再點「安裝」'];
+      note = '若選單裡沒有這個選項，可能已經安裝過了，請到手機主畫面或應用程式列表找。';
+    } else {
+      steps = ['用 Chrome 或 Edge 開啟這一頁', '點網址列右側的「安裝」圖示', '或從右上角選單選「投放、儲存及分享」→「安裝網頁應用程式」（Edge：「應用程式」→「安裝此網站為應用程式」）'];
+      note = 'macOS Safari 可用選單「檔案」→「加入 Dock」。';
+    }
+    var box = el('installHelp');
+    if(!box){
+      box = document.createElement('div'); box.id = 'installHelp';
+      box.addEventListener('click', function(e){ if(e.target === box || e.target.className == 'close') box.hidden = true; });
+      document.body.appendChild(box);
+    }
+    box.innerHTML = '<div class="box" role="dialog" aria-label="安裝 App"><h3>安裝 App</h3><ol>' +
+      steps.map(function(s){ return '<li>' + s + '</li>'; }).join('') + '</ol>' +
+      (note ? '<p>' + note + '</p>' : '') + '<button class="close" type="button">知道了</button></div>';
+    box.hidden = false;
+  }
+})();
+if('serviceWorker' in navigator) window.addEventListener('load', function(){ navigator.serviceWorker.register('sw.js'); });
+window.__proto = {state: state, compute: compute, run: run, parseQuery: parseQuery, deck: deck, deckAdd: deckAdd, deckRemove: deckRemove, deckCode: deckCode, loadCode: loadCode, saveAs: saveAs, readNames: readNames, showDetail: showDetail};
+fromURL(); el('q').value = state.q; el('searchbox').classList.toggle('has', !!state.q);
+applyTheme(); run();
+})();
