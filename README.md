@@ -41,6 +41,9 @@ python tools/build_card_info.py accusation-card-tool/public/cards.json
 ```
 
 ## Release note
+20261228 v1.04
+1. search/：黑暗模式下卡片資料表內的按鈕（如「列出專用卡」「關聯卡」）看不到字，改為淺色底深色字
+
 20261228 v1.03
 1. 牌組中不符合構築規則的卡改為紫色虛線框（與禁限卡外框區分）
 
